@@ -1,6 +1,8 @@
 use clap::{Parser, ValueEnum};
 use image::{DynamicImage, GenericImageView, ImageBuffer, Rgb, RgbImage};
 use std::path::Path;
+use tracing::{debug, error, info};
+use tracing_subscriber;
 
 #[derive(Debug, Clone, ValueEnum)]
 enum Direction {
@@ -31,21 +33,22 @@ struct Args {
     #[arg(long, value_enum)]
     dir: Option<Direction>,
 
-    /// Image conversion mode (scale or cut)
-    #[arg(long, value_enum, default_value = "scale")]
-    mode: Mode,
-
     /// Image dithering algorithm
     #[arg(long, value_enum, default_value = "floyd-steinberg")]
     dither: Dither,
 }
 
 fn main() {
+    // Initialize tracing
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .init();
+
     let args = Args::parse();
 
     // Check if input file exists
     if !Path::new(&args.image_file).exists() {
-        eprintln!("Error: file {} does not exist", args.image_file);
+        error!("Error: file {} does not exist", args.image_file);
         std::process::exit(1);
     }
 
@@ -53,7 +56,7 @@ fn main() {
     let input_image = match image::open(&args.image_file) {
         Ok(img) => img,
         Err(e) => {
-            eprintln!("Error opening image {}: {}", args.image_file, e);
+            error!("Error opening image {}: {}", args.image_file, e);
             std::process::exit(1);
         }
     };
@@ -74,10 +77,7 @@ fn main() {
     };
 
     // Process image based on mode
-    let processed_image = match args.mode {
-        Mode::Scale => scale_image(&input_image, target_width, target_height),
-        Mode::Cut => cut_image(&input_image, target_width, target_height),
-    };
+    let processed_image = scale_image(&input_image, target_width, target_height);
 
     // Apply color quantization and dithering
     let quantized_image = quantize_image(&processed_image, &args.dither);
@@ -85,22 +85,20 @@ fn main() {
     // Generate output filename
     let input_path = Path::new(&args.image_file);
     let stem = input_path.file_stem().unwrap().to_str().unwrap();
-    let output_filename = format!(
-        "{}_{}_output.bmp",
-        stem,
-        match args.mode {
-            Mode::Scale => "scale",
-            Mode::Cut => "cut",
-        }
-    );
+    let output_filename = format!("pic/{}.bmp", stem);
+    // mkdir if not exists
+    let output_dir = Path::new("pic");
+    if !output_dir.exists() {
+        std::fs::create_dir_all(output_dir).expect("Failed to create output directory");
+    }
 
     // Save output image
     if let Err(e) = quantized_image.save(&output_filename) {
-        eprintln!("Error saving image: {}", e);
+        error!("Error saving image: {}", e);
         std::process::exit(1);
     }
 
-    println!(
+    info!(
         "Successfully converted {} to {}",
         args.image_file, output_filename
     );
@@ -111,7 +109,7 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
 
     // Calculate scale ratio to fit within target dimensions while maintaining aspect ratio
     let scale_ratio =
-        (target_width as f32 / width as f32).max(target_height as f32 / height as f32);
+        (target_width as f32 / width as f32).min(target_height as f32 / height as f32);
 
     let resized_width = (width as f32 * scale_ratio) as u32;
     let resized_height = (height as f32 * scale_ratio) as u32;
@@ -130,8 +128,13 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
     }
 
     // Calculate centering position
-    let left = (target_width - resized_width) / 2;
-    let top = (target_height - resized_height) / 2;
+    debug!(
+        resized_with = resized_image.width(),
+        resized_height = resized_image.height(),
+        "Resized image dimensions"
+    );
+    let left = (target_width - resized_image.width()) / 2;
+    let top = (target_height - resized_image.height()) / 2;
 
     // Paste resized image onto canvas
     let resized_rgb = resized_image.to_rgb8();
@@ -146,37 +149,10 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
     DynamicImage::ImageRgb8(canvas)
 }
 
-fn cut_image(input_image: &DynamicImage, target_width: u32, target_height: u32) -> DynamicImage {
-    let (width, height) = input_image.dimensions();
-
-    let input_ratio = width as f32 / height as f32;
-    let target_ratio = target_width as f32 / target_height as f32;
-
-    let processed_image = if input_ratio > target_ratio {
-        // Image is wider than target ratio - crop width
-        let new_width = (height as f32 * target_ratio) as u32;
-        let crop_x = (width - new_width) / 2;
-        input_image.crop_imm(crop_x, 0, new_width, height)
-    } else {
-        // Image is taller than target ratio - crop height
-        let new_height = (width as f32 / target_ratio) as u32;
-        let crop_y = (height - new_height) / 2;
-        input_image.crop_imm(0, crop_y, width, new_height)
-    };
-
-    // Resize to exact target dimensions
-    processed_image.resize_exact(
-        target_width,
-        target_height,
-        image::imageops::FilterType::Lanczos3,
-    )
-}
-
 fn quantize_image(input_image: &DynamicImage, dither: &Dither) -> DynamicImage {
     let rgb_image = input_image.to_rgb8();
     let (width, height) = rgb_image.dimensions();
 
-    // Define the 7-color palette: black, white, yellow, red, blue, green
     let palette = vec![
         [0, 0, 0],       // black
         [255, 255, 255], // white
