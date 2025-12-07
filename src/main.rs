@@ -1,6 +1,7 @@
 use clap::{Parser, ValueEnum};
+use histogram_equalization::{ClaheGridSize, clahe_lab_rgb};
 use image::{DynamicImage, GenericImageView, ImageBuffer, Rgb, RgbImage};
-use nom_exif::*;
+use nom_exif::{Exif, ExifIter, ExifTag, MediaParser, MediaSource};
 use std::path::Path;
 use tracing::{debug, error, info};
 use tracing_subscriber;
@@ -37,6 +38,10 @@ struct Args {
     /// Image dithering algorithm
     #[arg(long, value_enum, default_value = "floyd-steinberg")]
     dither: Dither,
+
+    /// Apply CLAHE (Contrast Limited Adaptive Histogram Equalization) for enhanced contrast
+    #[arg(long, help = "Apply CLAHE for better contrast and detail enhancement")]
+    clahe: bool,
 }
 
 fn main() {
@@ -62,8 +67,16 @@ fn main() {
         }
     };
 
-    input_image = apply_exif_orientation(input_image, &args.image_file)
-        .expect("Should be able to parse image information");
+    input_image = match apply_exif_orientation(input_image.clone(), &args.image_file) {
+        Ok(img) => img,
+        Err(e) => {
+            error!(
+                "Failed to apply EXIF orientation for '{}': {}",
+                &args.image_file, e
+            );
+            input_image
+        }
+    };
 
     let (width, height) = input_image.dimensions();
 
@@ -80,8 +93,16 @@ fn main() {
         }
     };
 
-    let processed_image = scale_image(&input_image, target_width, target_height);
-    let quantized_image = quantize_image(&processed_image, &args.dither);
+    let mut scaled_image = scale_image(&input_image, target_width, target_height);
+
+    // Apply CLAHE equalization if requested
+    if args.clahe {
+        info!("Applying CLAHE (Contrast Limited Adaptive Histogram Equalization)");
+        scaled_image = apply_clahe(&scaled_image);
+    }
+
+    // Scale the image
+    let quantized_image = quantize_image(&scaled_image, &args.dither);
 
     // Generate output filename
     let input_path = Path::new(&args.image_file);
@@ -260,15 +281,70 @@ fn find_nearest_color(pixel: &[u8; 3], palette: &[[u8; 3]]) -> [u8; 3] {
     nearest_color
 }
 
-fn apply_exif_orientation(image: DynamicImage, file_path: &str) -> Result<DynamicImage> {
+fn apply_clahe(input_image: &DynamicImage) -> DynamicImage {
+    debug!("Starting CLAHE processing in LAB color space");
+
+    let rgb_image = input_image.to_rgb8();
+    let (width, height) = rgb_image.dimensions();
+
+    // Convert RGB to flat vector for CLAHE processing
+    let mut rgb_data = Vec::with_capacity((width * height * 3) as usize);
+    for pixel in rgb_image.pixels() {
+        rgb_data.push(pixel[0]);
+        rgb_data.push(pixel[1]);
+        rgb_data.push(pixel[2]);
+    }
+
+    // Apply CLAHE in LAB color space (8x8 tiles, clip limit 2.0)
+    let mut enhanced_data = vec![0u8; rgb_data.len()];
+    let grid_size = ClaheGridSize::new(8, 8);
+
+    clahe_lab_rgb(
+        &rgb_data,
+        (width * 3) as u32, // src_stride
+        &mut enhanced_data,
+        (width * 3) as u32, // dst_stride
+        width,
+        height,
+        2.0, // threshold
+        grid_size,
+        256, // bins_count
+    );
+
+    debug!("CLAHE processing completed, converting back to RGB");
+
+    // Convert back to ImageBuffer
+    let mut output = ImageBuffer::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let idx = ((y * width + x) * 3) as usize;
+            output.put_pixel(
+                x,
+                y,
+                Rgb([
+                    enhanced_data[idx],
+                    enhanced_data[idx + 1],
+                    enhanced_data[idx + 2],
+                ]),
+            );
+        }
+    }
+
+    DynamicImage::ImageRgb8(output)
+}
+
+fn apply_exif_orientation(
+    image: DynamicImage,
+    file_path: &str,
+) -> Result<DynamicImage, Box<dyn std::error::Error>> {
     let mut parser = MediaParser::new();
 
     let ms = MediaSource::file_path(file_path)?;
-    if (!ms.has_exif()) {
+    if !ms.has_exif() {
         debug!("No EXIF data found");
         return Ok(image);
     }
-    let iter_result: Result<ExifIter> = parser.parse(ms);
+    let iter_result: Result<ExifIter, _> = parser.parse(ms);
 
     match iter_result {
         Ok(iter) => {
