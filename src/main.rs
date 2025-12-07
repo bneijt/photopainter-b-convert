@@ -1,5 +1,6 @@
 use clap::{Parser, ValueEnum};
 use image::{DynamicImage, GenericImageView, ImageBuffer, Rgb, RgbImage};
+use nom_exif::*;
 use std::path::Path;
 use tracing::{debug, error, info};
 use tracing_subscriber;
@@ -41,7 +42,7 @@ struct Args {
 fn main() {
     // Initialize tracing
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
+        .with_max_level(tracing::Level::INFO)
         .init();
 
     let args = Args::parse();
@@ -53,13 +54,16 @@ fn main() {
     }
 
     // Read input image
-    let input_image = match image::open(&args.image_file) {
+    let mut input_image = match image::open(&args.image_file) {
         Ok(img) => img,
         Err(e) => {
             error!("Error opening image {}: {}", args.image_file, e);
             std::process::exit(1);
         }
     };
+
+    input_image = apply_exif_orientation(input_image, &args.image_file)
+        .expect("Should be able to parse image information");
 
     let (width, height) = input_image.dimensions();
 
@@ -76,10 +80,7 @@ fn main() {
         }
     };
 
-    // Process image based on mode
     let processed_image = scale_image(&input_image, target_width, target_height);
-
-    // Apply color quantization and dithering
     let quantized_image = quantize_image(&processed_image, &args.dither);
 
     // Generate output filename
@@ -257,4 +258,43 @@ fn find_nearest_color(pixel: &[u8; 3], palette: &[[u8; 3]]) -> [u8; 3] {
     }
 
     nearest_color
+}
+
+fn apply_exif_orientation(image: DynamicImage, file_path: &str) -> Result<DynamicImage> {
+    let mut parser = MediaParser::new();
+
+    let ms = MediaSource::file_path(file_path)?;
+    if (!ms.has_exif()) {
+        debug!("No EXIF data found");
+        return Ok(image);
+    }
+    let iter_result: Result<ExifIter> = parser.parse(ms);
+
+    match iter_result {
+        Ok(iter) => {
+            let exif: Exif = iter.into();
+            match exif.get(ExifTag::Orientation) {
+                Some(orientation) => {
+                    let orientation = orientation.as_u16();
+                    // Apply transformation based on orientation value
+                    Ok(match orientation {
+                        Some(1) => image,                     // Normal
+                        Some(2) => image.fliph(),             // Flip horizontal
+                        Some(3) => image.rotate180(),         // Rotate 180°
+                        Some(4) => image.flipv(),             // Flip vertical
+                        Some(5) => image.rotate90().fliph(),  // Rotate 90° CW + flip horizontal
+                        Some(6) => image.rotate90(),          // Rotate 90° CW
+                        Some(7) => image.rotate270().fliph(), // Rotate 90° CCW + flip horizontal
+                        Some(8) => image.rotate270(),         // Rotate 90° CCW
+                        _ => image,                           // Unknown orientation, return as-is
+                    })
+                }
+                None => Ok(image), // No orientation tag found
+            }
+        }
+        Err(e) => {
+            error!("Failed to parse EXIF data in {}: {}", file_path, e);
+            Ok(image)
+        }
+    }
 }
