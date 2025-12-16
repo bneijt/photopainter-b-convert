@@ -135,45 +135,99 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
     let (width, height) = input_image.dimensions();
 
     // Calculate scale ratio to fit within target dimensions while maintaining aspect ratio
+    let width_fit_ratio = target_width as f32 / width as f32;
+    let height_fit_ratio = target_height as f32 / height as f32;
     let scale_ratio =
         (target_width as f32 / width as f32).min(target_height as f32 / height as f32);
 
-    let resized_width = (width as f32 * scale_ratio) as u32;
-    let resized_height = (height as f32 * scale_ratio) as u32;
+    // Calculate potential white borders
+    let lr_border = target_width as f32 - (width as f32 * width_fit_ratio);
+    let tb_border = target_height as f32 - (height as f32 * height_fit_ratio);
 
-    // Resize image
-    let resized_image = input_image.resize(
-        resized_width,
-        resized_height,
-        image::imageops::FilterType::Lanczos3,
-    );
+    // Check if we should overfit to remove small borders (90px or less)
+    let should_overfit =
+        (lr_border > 1.0 && lr_border < 160.0) || (tb_border > 1.0 && tb_border < 160.0);
 
-    // Create target canvas with white background
-    let mut canvas = RgbImage::new(target_width, target_height);
-    for pixel in canvas.pixels_mut() {
-        *pixel = Rgb([255, 255, 255]);
-    }
+    if should_overfit {
+        debug!("Small border detected, overfitting image to remove borders");
 
-    // Calculate centering position
-    debug!(
-        resized_with = resized_image.width(),
-        resized_height = resized_image.height(),
-        "Resized image dimensions"
-    );
-    let left = (target_width - resized_image.width()) / 2;
-    let top = (target_height - resized_image.height()) / 2;
+        // Calculate scale ratio to fill target dimensions (overfit)
+        let overfit_scale_ratio = width_fit_ratio.min(height_fit_ratio);
 
-    // Paste resized image onto canvas
-    let resized_rgb = resized_image.to_rgb8();
-    for (x, y, pixel) in resized_rgb.enumerate_pixels() {
-        let target_x = left + x;
-        let target_y = top + y;
-        if target_x < target_width && target_y < target_height {
-            canvas.put_pixel(target_x, target_y, *pixel);
+        let overfit_width = (width as f32 * overfit_scale_ratio) as u32;
+        let overfit_height = (height as f32 * overfit_scale_ratio) as u32;
+
+        // Resize image to overfit
+        let overfit_image = input_image.resize(
+            overfit_width,
+            overfit_height,
+            image::imageops::FilterType::Lanczos3,
+        );
+
+        // Calculate crop position to center the image
+        let crop_x = if overfit_width > target_width {
+            (overfit_width - target_width) / 2
+        } else {
+            0
+        };
+        let crop_y = if overfit_height > target_height {
+            (overfit_height - target_height) / 2
+        } else {
+            0
+        };
+
+        // Crop to target dimensions
+        let cropped = overfit_image.crop_imm(crop_x, crop_y, target_width, target_height);
+
+        debug!(
+            overfit_width = overfit_width,
+            overfit_height = overfit_height,
+            crop_x = crop_x,
+            crop_y = crop_y,
+            "Overfitted and cropped image"
+        );
+
+        cropped
+    } else {
+        let resized_width = (width as f32 * scale_ratio) as u32;
+        let resized_height = (height as f32 * scale_ratio) as u32;
+
+        // Original behavior: resize and center on white canva
+        let resized_image = input_image.resize(
+            resized_width,
+            resized_height,
+            image::imageops::FilterType::Lanczos3,
+        );
+
+        // Create target canvas with white background
+        let mut canvas = RgbImage::new(target_width, target_height);
+        for pixel in canvas.pixels_mut() {
+            *pixel = Rgb([255, 255, 255]);
         }
-    }
 
-    DynamicImage::ImageRgb8(canvas)
+        // Calculate centering position
+        debug!(
+            resized_width = resized_image.width(),
+            resized_height = resized_image.height(),
+            horizontal_border = horizontal_border,
+            vertical_border = vertical_border,
+            "Using original scaling with white borders"
+        );
+        let left = horizontal_border;
+        let top = vertical_border;
+
+        // Paste resized image onto canvas
+        let resized_rgb = resized_image.to_rgb8();
+        for (x, y, pixel) in resized_rgb.enumerate_pixels() {
+            let target_x = left + x;
+            let target_y = top + y;
+            if target_x < target_width && target_y < target_height {
+                canvas.put_pixel(target_x, target_y, *pixel);
+            }
+        }
+
+        DynamicImage::ImageRgb8(canvas)
+    }
 }
 
 fn quantize_image(input_image: &DynamicImage, dither: &Dither) -> DynamicImage {
