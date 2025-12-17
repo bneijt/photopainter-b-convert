@@ -147,7 +147,7 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
 
     // Check if we should overfit to remove small borders (90px or less)
     let should_overfit =
-        (lr_border > 1.0 && lr_border <= 160.0) || (tb_border > 1.0 && tb_border < 160.0);
+        (lr_border > 1.0 && lr_border <= 160.0) || (tb_border > 1.0 && tb_border <= 160.0);
 
     if should_overfit {
         debug!("Small border detected, overfitting image to remove borders");
