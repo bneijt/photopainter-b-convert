@@ -141,12 +141,13 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
         (target_width as f32 / width as f32).min(target_height as f32 / height as f32);
 
     // Calculate potential white borders
-    let lr_border = target_width as f32 - (width as f32 * width_fit_ratio);
-    let tb_border = target_height as f32 - (height as f32 * height_fit_ratio);
+    let lr_border = target_width as f32 - (width as f32 * height_fit_ratio);
+    let tb_border = target_height as f32 - (height as f32 * width_fit_ratio);
+    info!("LR border: {}, TB border: {}", lr_border, tb_border);
 
     // Check if we should overfit to remove small borders (90px or less)
     let should_overfit =
-        (lr_border > 1.0 && lr_border < 160.0) || (tb_border > 1.0 && tb_border < 160.0);
+        (lr_border > 1.0 && lr_border <= 160.0) || (tb_border > 1.0 && tb_border < 160.0);
 
     if should_overfit {
         debug!("Small border detected, overfitting image to remove borders");
@@ -205,7 +206,10 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
             *pixel = Rgb([255, 255, 255]);
         }
 
-        // Calculate centering position
+        // Calculate centering position for the resized image
+        let horizontal_border = (target_width - resized_image.width()) / 2;
+        let vertical_border = (target_height - resized_image.height()) / 2;
+
         debug!(
             resized_width = resized_image.width(),
             resized_height = resized_image.height(),
