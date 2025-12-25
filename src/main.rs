@@ -28,8 +28,8 @@ enum Dither {
 #[command(name = "convert")]
 #[command(about = "Process some images")]
 struct Args {
-    /// Input image file
-    image_file: String,
+    /// Input image files
+    image_files: Vec<String>,
 
     /// Image direction (landscape or portrait)
     #[arg(long, value_enum)]
@@ -57,33 +57,65 @@ fn main() {
 
     let args = Args::parse();
 
-    // Check if input file exists
-    if !Path::new(&args.image_file).exists() {
-        error!("Error: file {} does not exist", args.image_file);
+    // Check if any input files were provided
+    if args.image_files.is_empty() {
+        error!("Error: no input files provided");
         std::process::exit(1);
     }
 
-    // Read input image
-    let mut input_image = match image::open(&args.image_file) {
-        Ok(img) => img,
-        Err(e) => {
-            error!("Error opening image {}: {}", args.image_file, e);
+    // Create output directory if it doesn't exist
+    let output_dir = Path::new("pic");
+    if !output_dir.exists() {
+        std::fs::create_dir_all(output_dir).expect("Failed to create output directory");
+    }
+
+    // Process each input file
+    for (index, image_file) in args.image_files.iter().enumerate() {
+        let output_filename = format!("pic/{:04}.bmp", index + 1);
+        
+        info!("Processing file {} of {}: {}", index + 1, args.image_files.len(), image_file);
+        
+        if let Err(e) = process_image(image_file, &output_filename, &args) {
+            error!("Error processing {}: {}", image_file, e);
             std::process::exit(1);
         }
-    };
+        
+        info!("Successfully converted {} to {}", image_file, output_filename);
+    }
+    
+    info!("All {} files processed successfully", args.image_files.len());
+}
 
-    input_image = match apply_exif_orientation(input_image.clone(), &args.image_file) {
+fn process_image(image_file: &str, output_filename: &str, args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    // Check if input file exists
+    if !Path::new(image_file).exists() {
+        return Err(format!("file {} does not exist", image_file).into());
+    }
+
+    // Read input image
+    let mut input_image = image::open(image_file)
+        .map_err(|e| format!("Error opening image {}: {}", image_file, e))?;
+
+    input_image = match apply_exif_orientation(input_image.clone(), image_file) {
         Ok(img) => img,
         Err(e) => {
             error!(
                 "Failed to apply EXIF orientation for '{}': {}",
-                &args.image_file, e
+                image_file, e
             );
             input_image
         }
     };
 
     let (width, height) = input_image.dimensions();
+
+    // If we skip portrait images, return early
+    if let Some(Direction::Landscape) = args.dir {
+        if height > width {
+            info!("Skipping portrait image '{}' as per --dir landscape option", image_file);
+            return Ok(());
+        }
+    }
 
     // Determine target size
     let (target_width, target_height) = match args.dir {
@@ -99,6 +131,8 @@ fn main() {
     };
 
     let mut scaled_image = scale_image(&input_image, target_width, target_height);
+    // Assert that the scaled image dimensions match the target dimensions
+    assert_eq!(scaled_image.dimensions(), (target_width, target_height));
 
     // Apply CLAHE equalization if requested
     if args.clahe {
@@ -109,26 +143,11 @@ fn main() {
     // Scale the image
     let quantized_image = quantize_image(&scaled_image, &args.dither);
 
-    // Generate output filename
-    let input_path = Path::new(&args.image_file);
-    let stem = input_path.file_stem().unwrap().to_str().unwrap();
-    let output_filename = format!("pic/{}.bmp", stem);
-    // mkdir if not exists
-    let output_dir = Path::new("pic");
-    if !output_dir.exists() {
-        std::fs::create_dir_all(output_dir).expect("Failed to create output directory");
-    }
-
     // Save output image
-    if let Err(e) = quantized_image.save(&output_filename) {
-        error!("Error saving image: {}", e);
-        std::process::exit(1);
-    }
+    quantized_image.save(output_filename)
+        .map_err(|e| format!("Error saving image: {}", e))?;
 
-    info!(
-        "Successfully converted {} to {}",
-        args.image_file, output_filename
-    );
+    Ok(())
 }
 
 fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32) -> DynamicImage {
@@ -141,8 +160,8 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
         (target_width as f32 / width as f32).min(target_height as f32 / height as f32);
 
     // Calculate potential white borders
-    let lr_border = target_width as f32 - (width as f32 * height_fit_ratio);
-    let tb_border = target_height as f32 - (height as f32 * width_fit_ratio);
+    let lr_border = target_width as f32 - (width as f32 * scale_ratio);
+    let tb_border = target_height as f32 - (height as f32 * scale_ratio);
     info!("LR border: {}, TB border: {}", lr_border, tb_border);
 
     // Check if we should overfit to remove small borders (90px or less)
@@ -153,10 +172,10 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
         debug!("Small border detected, overfitting image to remove borders");
 
         // Calculate scale ratio to fill target dimensions (overfit)
-        let overfit_scale_ratio = width_fit_ratio.min(height_fit_ratio);
+        let overfit_scale_ratio = width_fit_ratio.max(height_fit_ratio);
 
-        let overfit_width = (width as f32 * overfit_scale_ratio) as u32;
-        let overfit_height = (height as f32 * overfit_scale_ratio) as u32;
+        let overfit_width = (width as f32 * overfit_scale_ratio).ceil() as u32;
+        let overfit_height = (height as f32 * overfit_scale_ratio).ceil() as u32;
 
         // Resize image to overfit
         let overfit_image = input_image.resize(
@@ -177,10 +196,10 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
             0
         };
 
-        // Crop to target dimensions
+        // Crop to target dimensions - ensure we get exactly target dimensions
         let cropped = overfit_image.crop_imm(crop_x, crop_y, target_width, target_height);
 
-        debug!(
+        info!(
             overfit_width = overfit_width,
             overfit_height = overfit_height,
             crop_x = crop_x,
@@ -188,7 +207,7 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
             "Overfitted and cropped image"
         );
 
-        cropped
+        ensure_exact_dimensions(cropped, target_width, target_height)
     } else {
         let resized_width = (width as f32 * scale_ratio) as u32;
         let resized_height = (height as f32 * scale_ratio) as u32;
@@ -230,8 +249,74 @@ fn scale_image(input_image: &DynamicImage, target_width: u32, target_height: u32
             }
         }
 
-        DynamicImage::ImageRgb8(canvas)
+        ensure_exact_dimensions(DynamicImage::ImageRgb8(canvas), target_width, target_height)
     }
+}
+
+fn ensure_exact_dimensions(
+    mut image: DynamicImage,
+    target_width: u32,
+    target_height: u32,
+) -> DynamicImage {
+    let (current_width, current_height) = image.dimensions();
+
+    if current_width == target_width && current_height == target_height {
+        return image;
+    }
+
+    debug!(
+        "Adjusting dimensions from {}x{} to {}x{}",
+        current_width, current_height, target_width, target_height
+    );
+
+    // Create target canvas with white background
+    let mut canvas = RgbImage::new(target_width, target_height);
+    for pixel in canvas.pixels_mut() {
+        *pixel = Rgb([255, 255, 255]);
+    }
+
+    // Calculate centering position
+    let paste_x = if current_width < target_width {
+        (target_width - current_width) / 2
+    } else {
+        0
+    };
+    let paste_y = if current_height < target_height {
+        (target_height - current_height) / 2
+    } else {
+        0
+    };
+
+    // If source is larger, crop it first
+    if current_width > target_width || current_height > target_height {
+        let crop_x = if current_width > target_width {
+            (current_width - target_width) / 2
+        } else {
+            0
+        };
+        let crop_y = if current_height > target_height {
+            (current_height - target_height) / 2
+        } else {
+            0
+        };
+
+        let crop_width = target_width.min(current_width);
+        let crop_height = target_height.min(current_height);
+
+        image = image.crop_imm(crop_x, crop_y, crop_width, crop_height);
+    }
+
+    // Paste the image onto the canvas
+    let source_rgb = image.to_rgb8();
+    for (x, y, pixel) in source_rgb.enumerate_pixels() {
+        let target_x = paste_x + x;
+        let target_y = paste_y + y;
+        if target_x < target_width && target_y < target_height {
+            canvas.put_pixel(target_x, target_y, *pixel);
+        }
+    }
+
+    DynamicImage::ImageRgb8(canvas)
 }
 
 fn quantize_image(input_image: &DynamicImage, dither: &Dither) -> DynamicImage {
