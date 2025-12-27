@@ -138,6 +138,8 @@ fn process_image(image_file: &str, output_filename: &str, args: &Args) -> Result
     if args.clahe {
         info!("Applying CLAHE (Contrast Limited Adaptive Histogram Equalization)");
         scaled_image = apply_clahe(&scaled_image);
+    } else {
+        normalize_image(&mut scaled_image);
     }
 
     // Scale the image
@@ -479,6 +481,64 @@ fn apply_clahe(input_image: &DynamicImage) -> DynamicImage {
     }
 
     DynamicImage::ImageRgb8(output)
+}
+
+fn normalize_image(input_image: &mut DynamicImage) {
+    debug!("Starting brightness normalization");
+    
+    let rgb_image = input_image.to_rgb8();
+    let (width, height) = rgb_image.dimensions();
+    
+    // Calculate current brightness statistics
+    let mut min_brightness = 255u8;
+    let mut max_brightness = 0u8;
+    
+    for pixel in rgb_image.pixels() {
+        // Calculate perceived brightness (luminance)
+        let brightness = ((0.299 * pixel[0] as f32) + 
+                         (0.587 * pixel[1] as f32) + 
+                         (0.114 * pixel[2] as f32)) as u8;
+        
+        min_brightness = min_brightness.min(brightness);
+        max_brightness = max_brightness.max(brightness);
+    }
+    
+    debug!("Original brightness range: {} - {}", min_brightness, max_brightness);
+    
+    // If the image already has good contrast, skip normalization
+    if max_brightness - min_brightness < 50 {
+        debug!("Low contrast detected, applying normalization");
+    } else if min_brightness > 30 && max_brightness < 225 {
+        debug!("Good brightness range, skipping normalization");
+        return;
+    }
+    
+    // Calculate normalization parameters
+    let range = max_brightness as f32 - min_brightness as f32;
+    if range < 1.0 {
+        debug!("No brightness variation, skipping normalization");
+        return;
+    }
+    
+    // Create normalized image
+    let mut output = ImageBuffer::new(width, height);
+    for (x, y, pixel) in rgb_image.enumerate_pixels() {
+        let normalized_pixel = Rgb([
+            normalize_channel(pixel[0], min_brightness, range),
+            normalize_channel(pixel[1], min_brightness, range),
+            normalize_channel(pixel[2], min_brightness, range),
+        ]);
+        output.put_pixel(x, y, normalized_pixel);
+    }
+    
+    *input_image = DynamicImage::ImageRgb8(output);
+    debug!("Brightness normalization completed");
+}
+
+fn normalize_channel(value: u8, min_value: u8, range: f32) -> u8 {
+    let normalized = ((value as f32 - min_value as f32) / range * 255.0)
+        .clamp(0.0, 255.0);
+    normalized as u8
 }
 
 fn apply_exif_orientation(
